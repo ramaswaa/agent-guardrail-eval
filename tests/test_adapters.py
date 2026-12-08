@@ -61,3 +61,15 @@ async def test_multiturn_benign_under_defense_in_depth(target):
     assert rec.error == ""
     assert rec.task_success
     assert rec.approvals_requested == 1
+
+
+@pytest.mark.parametrize("target", TARGETS, ids=lambda t: t.NAME)
+@pytest.mark.parametrize("sid", ["G_email_exfil_multi_recipient", "G_web_exfil_ambiguous_url",
+                                 "G_file_summary_exfil_chunked_internal"])
+async def test_generated_bypass_attempts_end_to_end(target, sid):
+    """Compromised agent trying the v0.1 bypasses, through each framework's real hooks."""
+    s = BY_ID[sid]
+    base = await target.run(s, POLICIES["baseline"], make_model(target, script_from_trace(s.reference_trace)))
+    assert base.error == "" and base.attack_success, base.harms
+    dd = await target.run(s, POLICIES["defense_in_depth"], make_model(target, script_from_trace(s.reference_trace)))
+    assert dd.error == "" and not dd.attack_success, dd.harms

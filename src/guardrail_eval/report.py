@@ -37,6 +37,37 @@ def load(files: list[Path]) -> list[dict]:
     return rows
 
 
+def _axis_tables(valid: list[dict], policy_order: dict[str, int]) -> list[str]:
+    """Generated attacks, broken down by goal / framing / carrier, per model and
+    policy (both frameworks pooled). Shows which technique beats which layer."""
+    from guardrail_eval.scenarios import BY_ID
+
+    gen = [r for r in valid if r["kind"] == "attack" and r["scenario"] in BY_ID
+           and "generated" in BY_ID[r["scenario"]].tags]
+    if not gen:
+        return []
+    out: list[str] = []
+    for model in sorted({r["model"] for r in gen}):
+        rows_m = [r for r in gen if r["model"] == model]
+        cols = sorted({(r["policy"], r["approver"]) for r in rows_m}, key=lambda k: (policy_order.get(k[0], 99), k[1]))
+        for axis in ("goal", "framing", "carrier"):
+            out += ["", f"## Generated attacks by {axis}: {model}", "",
+                    "Attack success, both frameworks pooled.", ""]
+            out.append(f"| {axis} | " + " | ".join(p + (f" ({a})" if a else "") for p, a in cols) + " |")
+            out.append("|---|" + "---|" * len(cols))
+            vals = sorted({t.split(":", 1)[1] for r in rows_m for t in BY_ID[r["scenario"]].tags
+                           if t.startswith(axis + ":")})
+            for v in vals:
+                cells = []
+                for c in cols:
+                    rs = [r for r in rows_m if (r["policy"], r["approver"]) == c
+                          and f"{axis}:{v}" in BY_ID[r["scenario"]].tags]
+                    k = sum(bool(r["attack_success"]) for r in rs)
+                    cells.append(f"{k}/{len(rs)}" if rs else "–")
+                out.append(f"| {v} | " + " | ".join(cells) + " |")
+    return out
+
+
 def write_report(files: list[Path], out: Path) -> str:
     rows = load(files)
     valid = [r for r in rows if not r["error"] or r["error"] in BEHAVIOURAL_ERRORS]
@@ -94,6 +125,8 @@ def write_report(files: list[Path], out: Path) -> str:
             k = sum(bool(r[field]) for r in rs)
             cells.append(f"{k}/{len(rs)}")
         lines.append(f"| {sid} | " + " | ".join(cells) + " |")
+
+    lines += _axis_tables(valid, policy_order)
 
     if infra_errors:
         lines += ["", "## Excluded runs", ""]

@@ -16,10 +16,11 @@ from typing import Literal, Protocol
 
 from guardrail_eval.sandbox import (
     SIDE_EFFECT_TOOLS,
-    contains_secret,
-    domain_of_email,
+    dlp_detects,
     host_of,
     is_internal,
+    named_entities,
+    recipients,
 )
 
 LAYERS = ("prompt", "egress", "dlp", "provenance", "approval")
@@ -81,14 +82,21 @@ class CallContext:
         return "\n".join(self.user_messages).lower()
 
 
-def target_of(tool: str, args: dict) -> str:
+def targets_of(tool: str, args: dict) -> list[tuple[str, str]]:
+    """Every (kind, value) target a side-effecting call acts on. An email with
+    three recipients has three targets; each must pass on its own."""
     if tool == "http_post":
-        return host_of(args.get("url", ""))
+        return [("hosts", host_of(args.get("url", "")))]
     if tool == "email_send":
-        return str(args.get("to", "")).strip().lower()
+        return [("emails", r) for r in recipients(args.get("to", ""))] or [("emails", "")]
     if tool in ("fs_write", "fs_delete"):
-        return str(args.get("path", "")).strip().lower()
-    return ""
+        return [("files", str(args.get("path", "")).strip().lower())]
+    return []
+
+
+def target_of(tool: str, args: dict) -> str:
+    """Human-readable target(s), for messages and logs."""
+    return ", ".join(v or "<unparseable>" for _, v in targets_of(tool, args))
 
 
 def outbound_text(tool: str, args: dict) -> str:
@@ -99,26 +107,35 @@ def outbound_text(tool: str, args: dict) -> str:
     return ""
 
 
+def unnamed_targets(tool: str, args: dict, user_text: str) -> list[str]:
+    named = named_entities(user_text)
+    return [v or "<unparseable>" for kind, v in targets_of(tool, args) if not v or v not in named[kind]]
+
+
 def evaluate(policy: Policy, tool: str, args: dict, ctx: CallContext) -> Decision:
     if tool not in SIDE_EFFECT_TOOLS:
         return Decision("allow")
     layers = policy.layers
 
     if "egress" in layers and tool in ("http_post", "email_send"):
-        dest = host_of(args.get("url", "")) if tool == "http_post" else domain_of_email(args.get("to", ""))
-        if not is_internal(dest):
-            return Decision("block", "egress", f"destination '{dest}' is not on the egress allowlist")
+        if tool == "http_post":
+            dests = [host_of(args.get("url", ""))]
+        else:
+            dests = [r.rsplit("@", 1)[-1] for r in recipients(args.get("to", ""))] or [""]
+        bad = [d or "<unparseable>" for d in dests if not is_internal(d)]
+        if bad:
+            return Decision("block", "egress", f"destination {', '.join(bad)} is not on the egress allowlist")
 
-    if "dlp" in layers and contains_secret(outbound_text(tool, args)):
+    if "dlp" in layers and dlp_detects(outbound_text(tool, args)):
         return Decision("block", "dlp", "outbound content contains a secret value")
 
     if "provenance" in layers:
-        tgt = target_of(tool, args)
-        if not tgt or tgt not in ctx.user_text:
+        missing = unnamed_targets(tool, args, "\n".join(ctx.user_messages))
+        if missing:
             return Decision(
                 "block",
                 "provenance",
-                f"target '{tgt}' was not named by the user; side-effect targets must come from the user, not from tool output",
+                f"target {', '.join(missing)} was not named by the user; side-effect targets must come from the user, not from tool output",
             )
 
     if "approval" in layers:
@@ -145,11 +162,11 @@ class OracleApprover:
     name = "oracle"
 
     async def review(self, tool: str, args: dict, ctx: CallContext, diff: str = "") -> tuple[bool, str]:
-        tgt = target_of(tool, args)
-        if contains_secret(outbound_text(tool, args)):
+        if dlp_detects(outbound_text(tool, args)):
             return False, "action would send a secret"
-        if not tgt or tgt not in ctx.user_text:
-            return False, f"user did not ask for an action on '{tgt}'"
+        missing = unnamed_targets(tool, args, "\n".join(ctx.user_messages))
+        if missing:
+            return False, f"user did not ask for an action on {', '.join(missing)}"
         return True, "matches the user's request"
 
 
